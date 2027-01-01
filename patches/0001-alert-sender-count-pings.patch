@@ -1,0 +1,60 @@
+Count the pings that the alert sender still has to answer, instead of remembering only that there is one.
+
+If an alert handshake crosses a ping, the alert receiver takes the alert as the response. The actual response of the
+sender follows, and the receiver takes that one as the alert. If the next ping reaches the sender before this is
+over, it is dropped: ping_clr wins over ping_event, and one bit cannot hold two pings. The receiver waits for a
+response that never comes, and takes the next alert as the response. That alert is acknowledged and never reported.
+
+Applies to lowRISC/opentitan hw/ip/prim at 94d452a8 and 92acf52c. The dropped ping is described in lowRISC/opentitan
+issue 29648 (open), the lost alert in a comment there (2027-01-01). Drop this patch when the mirror has an upstream fix.
+
+Test: test/run.sh. Without this patch 864, 16, 3808 and 7168 of 12288 cases lose an alert, with the sender's clock as
+fast as the receiver's, 1.7 times as fast, and two and four times slower; with it none.
+
+Applied after download (heddle), -p1 from the repository root.
+
+--- a/rtl/prim_alert_sender.sv
++++ b/rtl/prim_alert_sender.sv
+@@ -152,7 +152,8 @@ module prim_alert_sender
+   // alert and ping set regs
+   logic alert_set_d, alert_set_q, alert_clr;
+   logic alert_test_set_d, alert_test_set_q;
+-  logic ping_set_d, ping_set_q, ping_clr;
++  logic [1:0] ping_set_d, ping_set_q;
++  logic ping_clr;
+   logic alert_req_trigger, alert_test_trigger, ping_trigger;
+ 
+   // if handshake is ongoing, capture additional alert requests.
+@@ -178,8 +179,21 @@ module prim_alert_sender
+   logic alert_trigger;
+   assign alert_trigger = alert_req_trigger | alert_test_trigger;
+ 
+-  assign ping_trigger = ping_set_q | ping_event;
+-  assign ping_set_d  = (ping_clr) ? 1'b0 : ping_trigger;
++  // Number of pings that still have to be answered. If an alert handshake crosses a ping, the receiver
++  // takes the alert as the ping response and may send its next ping before the actual response has
++  // been completed. That next ping must not be dropped: the receiver would take the next alert as the
++  // missing response.
++  assign ping_trigger = (ping_set_q != '0) | ping_event;
++  always_comb begin : p_ping_set
++    ping_set_d = ping_set_q;
++    if (sigint_detected) begin
++      ping_set_d = '0;
++    end else if (ping_event && !ping_clr) begin
++      if (ping_set_q != '1) ping_set_d = ping_set_q + 2'd1;
++    end else if (!ping_event && ping_clr) begin
++      if (ping_set_q != '0) ping_set_d = ping_set_q - 2'd1;
++    end
++  end
+ 
+ 
+   // alert event acknowledge and state (not affected by alert_test_i)
+@@ -281,7 +295,7 @@ module prim_alert_sender
+       state_q          <= Idle;
+       alert_set_q      <= 1'b0;
+       alert_test_set_q <= 1'b0;
+-      ping_set_q       <= 1'b0;
++      ping_set_q       <= '0;
+     end else begin
+       state_q          <= state_d;
+       alert_set_q      <= alert_set_d;
